@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime
 from typing import (
@@ -55,7 +56,7 @@ from .emoji import Emoji
 from .errors import InvalidData
 from .permissions import PermissionOverwrite
 from .colour import Colour
-from .errors import ClientException
+from .errors import ClientException, RateLimited
 from .channel import *
 from .channel import _guild_channel_factory
 from .channel import _threaded_guild_channel_factory
@@ -76,6 +77,10 @@ from .enums import (
     ForumOrderType,
     ForumLayoutType,
     OnboardingMode,
+    SearchSortBy,
+    SearchSortOrder,
+    SearchAuthorType,
+    SearchHasType,
 )
 from .mixins import Hashable
 from .user import User
@@ -102,6 +107,8 @@ __all__ = (
     'Guild',
     'GuildPreview',
     'BanEntry',
+    'SearchResult',
+    'GuildSearchResults',
 )
 
 MISSING = utils.MISSING
@@ -139,7 +146,7 @@ if TYPE_CHECKING:
     from .types.snowflake import SnowflakeList
     from .types.widget import EditWidgetSettings
     from .types.audit_log import AuditLogEvent
-    from .message import EmojiInputType
+    from .message import EmojiInputType, Message
     from .onboarding import OnboardingPrompt
 
     VocalGuildChannel = Union[VoiceChannel, StageChannel]
@@ -155,6 +162,40 @@ class BanEntry(NamedTuple):
 class BulkBanResult(NamedTuple):
     banned: List[Object]
     failed: List[Object]
+
+
+class SearchResult(NamedTuple):
+    message: Message
+    context: List[Message]
+
+
+class GuildSearchResults:
+    """Represents the results of :meth:`Guild.search`.
+
+    This is an :term:`asynchronous iterator` yielding :class:`SearchResult`
+    objects. Search metadata attributes remain ``None`` until the first page
+    is fetched.
+
+    .. versionadded:: 2.8
+
+    Attributes
+    -----------
+    total_results: Optional[:class:`int`]
+        Total number of messages matching the search.
+    doing_deep_historical_index: Optional[:class:`bool`]
+        Whether Discord is still running a deep historical index for this guild.
+    documents_indexed: Optional[:class:`int`]
+        Number of indexed messages reported by Discord, if present.
+    """
+
+    def __init__(self, iterator: AsyncIterator[SearchResult]) -> None:
+        self.__iterator: AsyncIterator[SearchResult] = iterator
+        self.total_results: Optional[int] = None
+        self.doing_deep_historical_index: Optional[bool] = None
+        self.documents_indexed: Optional[int] = None
+
+    def __aiter__(self) -> AsyncIterator[SearchResult]:
+        return self.__iterator
 
 
 class _GuildLimit(NamedTuple):
@@ -4358,6 +4399,222 @@ class Guild(Hashable):
             if count < 100:
                 # There's no data left after this
                 break
+
+    def search(
+        self,
+        *,
+        content: Optional[str] = None,
+        slop: Optional[int] = None,
+        author: Sequence[Snowflake] = MISSING,
+        author_type: Union[SearchAuthorType, Sequence[SearchAuthorType]] = MISSING,
+        mentions: Sequence[Snowflake] = MISSING,
+        mentions_role: Sequence[Snowflake] = MISSING,
+        mention_everyone: Optional[bool] = None,
+        replied_to_user: Sequence[Snowflake] = MISSING,
+        replied_to_message: Sequence[Snowflake] = MISSING,
+        before: Optional[SnowflakeTime] = None,
+        after: Optional[SnowflakeTime] = None,
+        has: Union[SearchHasType, Sequence[SearchHasType]] = MISSING,
+        link_hostname: Sequence[str] = MISSING,
+        embed_provider: Sequence[str] = MISSING,
+        embed_type: Sequence[str] = MISSING,
+        attachment_extension: Sequence[str] = MISSING,
+        attachment_filename: Sequence[str] = MISSING,
+        pinned: Optional[bool] = None,
+        include_nsfw: Optional[bool] = None,
+        channel: Sequence[Snowflake] = MISSING,
+        sort_by: SearchSortBy = SearchSortBy.timestamp,
+        sort_order: SearchSortOrder = SearchSortOrder.descending,
+        cursor: Optional[str] = None,
+        limit: Optional[int] = 25,
+        wait_for_index: bool = True,
+    ) -> GuildSearchResults:
+        """Returns a :class:`GuildSearchResults` iterator for searching guild messages.
+
+        Requires :attr:`~Permissions.read_message_history`. Searching by ``content``
+        also requires :attr:`~Intents.message_content`.
+
+        If Discord returns HTTP 202 while the guild is still being indexed, this
+        waits for ``retry_after`` seconds and retries unless ``wait_for_index`` is
+        ``False``, in which case :exc:`RateLimited` is raised.
+
+        .. versionadded:: 2.8
+
+        Parameters
+        -----------
+        content: Optional[:class:`str`]
+            Phrase to match in message content.
+        slop: Optional[:class:`int`]
+            Allowed fuzziness (0-100) when matching ``content``.
+        author: Sequence[:class:`abc.Snowflake`]
+            Filter to messages sent by these authors.
+        author_type: Union[:class:`SearchAuthorType`, Sequence[:class:`SearchAuthorType`]]
+            Filter by author type.
+        mentions: Sequence[:class:`abc.Snowflake`]
+            Filter to messages mentioning these users.
+        mentions_role: Sequence[:class:`abc.Snowflake`]
+            Filter to messages mentioning these roles.
+        mention_everyone: Optional[:class:`bool`]
+            Filter by whether messages mention everyone.
+        replied_to_user: Sequence[:class:`abc.Snowflake`]
+            Filter to replies targeting these users.
+        replied_to_message: Sequence[:class:`abc.Snowflake`]
+            Filter to replies targeting these messages.
+        before: Optional[Union[:class:`abc.Snowflake`, :class:`datetime.datetime`]]
+            Only return messages before this message or datetime.
+        after: Optional[Union[:class:`abc.Snowflake`, :class:`datetime.datetime`]]
+            Only return messages after this message or datetime.
+        has: Union[:class:`SearchHasType`, Sequence[:class:`SearchHasType`]]
+            Filter by content feature (links, embeds, files, etc.).
+        link_hostname: Sequence[:class:`str`]
+            Filter to messages containing links for these hostnames.
+        embed_provider: Sequence[:class:`str`]
+            Filter to messages with embeds from these providers.
+        embed_type: Sequence[:class:`str`]
+            Filter to messages with embeds of these types.
+        attachment_extension: Sequence[:class:`str`]
+            Filter to messages with attachments using these extensions.
+        attachment_filename: Sequence[:class:`str`]
+            Filter to messages with attachments matching these filenames.
+        pinned: Optional[:class:`bool`]
+            Filter by pinned state.
+        include_nsfw: Optional[:class:`bool`]
+            Whether to include results from NSFW channels.
+        channel: Sequence[:class:`abc.Snowflake`]
+            Restrict search to these channels.
+        sort_by: :class:`SearchSortBy`
+            Sort criterion. Defaults to :attr:`SearchSortBy.timestamp`.
+        sort_order: :class:`SearchSortOrder`
+            Sort direction. Defaults to :attr:`SearchSortOrder.descending`.
+        cursor: Optional[:class:`str`]
+            Opaque pagination cursor. Fetches a single page when provided.
+        limit: Optional[:class:`int`]
+            Maximum number of hits to yield, or ``None`` up to Discord's offset cap.
+        wait_for_index: :class:`bool`
+            Wait and retry on indexing HTTP 202 responses instead of raising
+            :exc:`RateLimited`. Defaults to ``True``.
+
+        Raises
+        -------
+        Forbidden
+            You do not have permissions to search messages in this guild.
+        HTTPException
+            The search request failed.
+        RateLimited
+            The guild index is not ready yet and ``wait_for_index`` is ``False``.
+
+        Yields
+        -------
+        :class:`SearchResult`
+            Matched message and its surrounding context messages.
+        """
+        from .message import Message
+
+        if isinstance(before, datetime.datetime):
+            before = Object(id=utils.time_snowflake(before, high=False))
+        if isinstance(after, datetime.datetime):
+            after = Object(id=utils.time_snowflake(after, high=True))
+
+        def _enum_values(value: Any) -> Optional[List[str]]:
+            if value is MISSING:
+                return None
+            if isinstance(value, (SearchAuthorType, SearchHasType)):
+                value = (value,)
+            return [item.value for item in value]
+
+        def _snowflake_values(value: Any) -> Optional[List[int]]:
+            if value is MISSING:
+                return None
+            return [snowflake.id for snowflake in value]
+
+        async def _iterator() -> AsyncIterator[SearchResult]:
+            offset = 0
+            remaining = limit
+
+            while True:
+                if offset > 9975:
+                    return
+                retrieve = 25 if remaining is None else max(0, min(remaining, 25))
+                if retrieve < 1:
+                    return
+
+                data: Any = await self._state.http.search_guild_messages(
+                    self.id,
+                    sort_by=sort_by.value,
+                    sort_order=sort_order.value,
+                    content=content,
+                    slop=slop,
+                    author_id=_snowflake_values(author),
+                    author_type=_enum_values(author_type),
+                    mentions=_snowflake_values(mentions),
+                    mentions_role_id=_snowflake_values(mentions_role),
+                    mention_everyone=mention_everyone,
+                    replied_to_user_id=_snowflake_values(replied_to_user),
+                    replied_to_message_id=_snowflake_values(replied_to_message),
+                    min_id=after.id if after is not None else None,
+                    max_id=before.id if before is not None else None,
+                    limit=retrieve,
+                    offset=None if cursor is not None else offset,
+                    cursor=cursor,
+                    has=_enum_values(has),
+                    link_hostname=list(link_hostname) if link_hostname is not MISSING else None,
+                    embed_provider=list(embed_provider) if embed_provider is not MISSING else None,
+                    embed_type=list(embed_type) if embed_type is not MISSING else None,
+                    attachment_extension=list(attachment_extension) if attachment_extension is not MISSING else None,
+                    attachment_filename=list(attachment_filename) if attachment_filename is not MISSING else None,
+                    pinned=pinned,
+                    include_nsfw=include_nsfw,
+                    channel_id=_snowflake_values(channel),
+                )
+
+                if 'messages' not in data:
+                    retry_after = float(data.get('retry_after') or 0.0)
+                    if not wait_for_index:
+                        raise RateLimited(retry_after)
+                    await asyncio.sleep(retry_after)
+                    continue
+
+                results.total_results = data.get('total_results')
+                results.doing_deep_historical_index = data.get('doing_deep_historical_index')
+                results.documents_indexed = data.get('documents_indexed')
+
+                groups = data['messages']
+                if not groups:
+                    return
+
+                for group in groups:
+                    context: List[Message] = []
+                    hit: Optional[Message] = None
+
+                    for raw_message in group:
+                        resolved_channel, _ = self._state._get_guild_channel(raw_message, self.id)
+                        constructed = Message(channel=resolved_channel, data=raw_message, state=self._state)  # type: ignore
+
+                        if raw_message.get('hit'):
+                            hit = constructed
+                        else:
+                            context.append(constructed)
+
+                    if hit is None and context:
+                        hit = context.pop(0)
+
+                    if hit is not None:
+                        yield SearchResult(message=hit, context=context)
+
+                if remaining is not None:
+                    remaining -= len(groups)
+                    if remaining <= 0:
+                        return
+
+                if cursor is not None:
+                    return
+
+                offset += len(groups)
+                if results.total_results is not None and offset >= results.total_results:
+                    return
+
+        results = GuildSearchResults(_iterator())
+        return results
 
     async def widget(self) -> Widget:
         """|coro|
