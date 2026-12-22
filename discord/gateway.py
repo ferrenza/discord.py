@@ -667,13 +667,15 @@ class DiscordWebSocket:
                 self._keep_alive.stop()
                 self._keep_alive = None
 
-            await self.socket.close(code=4000)
             if isinstance(e, asyncio.TimeoutError):
+                await self.socket.close(code=4000)
                 _log.debug('Timed out receiving packet. Attempting a reconnect.')
                 raise ReconnectWebSocket(self.shard_id) from None
 
             code = self._close_code or self.socket.close_code
-            if self._can_handle_close():
+            can_handle = self._can_handle_close()
+            await self.socket.close(code=4000)
+            if can_handle:
                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
                 raise ReconnectWebSocket(self.shard_id) from None
             else:
