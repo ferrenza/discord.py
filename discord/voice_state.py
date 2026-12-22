@@ -42,6 +42,7 @@ from __future__ import annotations
 import select
 import socket
 import asyncio
+import errno
 import logging
 import threading
 
@@ -166,8 +167,9 @@ class SocketReader(threading.Thread):
 
             try:
                 data = self.state.socket.recv(2048)
-            except OSError:
-                _log.debug('Error reading from socket in %s, this should be safe to ignore', self, exc_info=True)
+            except OSError as e:
+                if e.errno != errno.EBADF:
+                    _log.debug('Error reading from socket in %s, this should be safe to ignore', self, exc_info=True)
             else:
                 for cb in self._callbacks:
                     try:
@@ -513,7 +515,7 @@ class VoiceConnectionState:
             return
 
         try:
-            if send_leave:
+            if send_leave and self.state is not ConnectionFlowState.disconnected:
                 await self._voice_disconnect()
             if self.ws:
                 await self.ws.close()
