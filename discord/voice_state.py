@@ -334,10 +334,11 @@ class VoiceConnectionState:
                 self._expecting_disconnect = False
             else:
                 _log.debug('We were externally disconnected from voice.')
-                await self.disconnect()
+                await self.disconnect(send_leave=False)
 
             return
 
+        self._disconnected.clear()
         channel_id = int(channel_id)
         self.session_id = data['session_id']
 
@@ -505,12 +506,15 @@ class VoiceConnectionState:
         if not self._runner:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
 
-    async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
+    async def disconnect(
+        self, *, force: bool = True, cleanup: bool = True, wait: bool = False, send_leave: bool = True
+    ) -> None:
         if not force and not self.is_connected():
             return
 
         try:
-            await self._voice_disconnect()
+            if send_leave:
+                await self._voice_disconnect()
             if self.ws:
                 await self.ws.close()
         except Exception:
@@ -535,7 +539,7 @@ class VoiceConnectionState:
             self.port = MISSING
 
             # Skip this part if disconnect was called from the poll loop task
-            if wait and not self._inside_runner():
+            if wait and not self._inside_runner() and not self._disconnected.is_set():
                 # Wait for the voice_state_update event confirming the bot left the voice channel.
                 # This prevents a race condition caused by disconnecting and immediately connecting again.
                 # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
@@ -691,7 +695,7 @@ class VoiceConnectionState:
                         # This condition is a race between the main ws event and the voice ws closing
                         if self._disconnected.is_set():
                             _log.info('Disconnected from voice by discord, close code %d.', exc.code)
-                            await self.disconnect()
+                            await self.disconnect(send_leave=False)
                             break
 
                         # We may have been moved to a different channel
